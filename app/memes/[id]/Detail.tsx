@@ -11,8 +11,8 @@ import DeleteMeme from '../ui/DeleteMeme'
 import { useGeneration } from '../ui/Generation'
 import { reportError } from '@/lib/report'
 
-// Draw the photo plus caption onto a canvas and download it as a PNG
-async function downloadMeme(url: string, caption: string, id: number) {
+// Draw the photo plus caption onto a canvas and return it as a PNG file
+async function renderMeme(url: string, caption: string, id: number): Promise<File> {
   const img = new Image()
   img.crossOrigin = 'anonymous'
   img.src = url
@@ -57,11 +57,36 @@ async function downloadMeme(url: string, caption: string, id: number) {
 
   const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/png'))
   if (!blob) throw new Error('Export failed')
+  return new File([blob], `caption-club-${id}.png`, { type: 'image/png' })
+}
+
+function saveFile(file: File) {
   const a = document.createElement('a')
-  a.href = URL.createObjectURL(blob)
-  a.download = `caption-club-${id}.png`
+  a.href = URL.createObjectURL(file)
+  a.download = file.name
   a.click()
   setTimeout(() => URL.revokeObjectURL(a.href), 1000)
+}
+
+// Get the finished meme into a group chat the quickest way this device allows:
+// the share sheet on phones, the clipboard on laptops, a download as a last resort.
+async function sendMeme(file: File): Promise<'shared' | 'copied' | 'saved' | 'cancelled'> {
+  if (navigator.canShare?.({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file] })
+      return 'shared'
+    } catch (e) {
+      if ((e as Error).name === 'AbortError') return 'cancelled'
+    }
+  }
+  if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': file })])
+      return 'copied'
+    } catch { /* fall through to a download */ }
+  }
+  saveFile(file)
+  return 'saved'
 }
 
 const CONFETTI_COLORS = ['#FFD25A', '#FFE7A3', '#C2183F', '#F7F0E3', '#FF8FA6']
@@ -96,8 +121,10 @@ export default function Detail({
   const [votes, setVotes] = useState(initialVotes)
   const [pending, setPending] = useState<Record<number, boolean>>({})
   const [preview, setPreview] = useState<number | null>(null)
+  // The caption you clicked stays on the photo, and it's the one that gets shared
+  const [picked, setPicked] = useState<number | null>(null)
   const [toast, setToast] = useState('')
-  const [downloading, setDownloading] = useState(false)
+  const [busy, setBusy] = useState<'send' | 'save' | null>(null)
   const [burst, setBurst] = useState(0)
 
   function celebrate() {
@@ -136,8 +163,9 @@ export default function Detail({
 
   const leader = leaderOf(meme.captions, scores)
   const leaderScore = leader ? scores[leader.id] ?? 0 : 0
-  const shown = meme.captions.find((c) => c.id === preview) ?? leader
-  const isPreview = preview !== null && preview !== leader?.id
+  const chosen = meme.captions.find((c) => c.id === picked) ?? leader ?? meme.captions[0]
+  const shown = meme.captions.find((c) => c.id === preview) ?? chosen
+  const isPreview = shown !== undefined && shown.id !== leader?.id
 
   // The lineup always reads 1 to 5 from the top: most votes first, ties keep the AI's original order
   const ordered = [...meme.captions].sort((a, b) => (scores[b.id] ?? 0) - (scores[a.id] ?? 0) || a.id - b.id)
@@ -193,16 +221,24 @@ export default function Detail({
     }
   }
 
-  async function download() {
-    if (!meme.url || !shown || downloading) return
-    setDownloading(true)
+  async function exportMeme(kind: 'send' | 'save') {
+    if (!meme.url || !chosen || busy) return
+    setBusy(kind)
     try {
-      await downloadMeme(meme.url, leader?.content ?? shown.content, meme.id)
+      const file = await renderMeme(meme.url, chosen.content, meme.id)
+      if (kind === 'save') {
+        saveFile(file)
+        setToast('Meme saved to your downloads.')
+      } else {
+        const how = await sendMeme(file)
+        if (how === 'copied') setToast('Meme copied. Paste it into your group chat.')
+        if (how === 'saved') setToast('Meme saved. Drop it into your group chat.')
+      }
     } catch (e) {
-      reportError('download', e, { memeId: meme.id })
-      setToast('Couldn’t create the download. Refresh and try again.')
+      reportError('download', e, { memeId: meme.id, kind })
+      setToast('Couldn’t create the meme image. Refresh and try again.')
     } finally {
-      setDownloading(false)
+      setBusy(null)
     }
   }
 
@@ -224,7 +260,7 @@ export default function Detail({
               url={meme.url}
               caption={shown?.content ?? ''}
               alt={meme.description}
-              label={isPreview ? 'Preview' : leaderScore > 0 ? 'Headliner' : isOwner ? 'Yours' : undefined}
+              label={isPreview ? (shown?.id === picked ? 'Your pick' : 'Preview') : leaderScore > 0 ? 'Headliner' : isOwner ? 'Yours' : undefined}
             />
             {burst > 0 && (
               <div className="c-confetti" key={burst} aria-hidden="true">
@@ -238,8 +274,12 @@ export default function Detail({
             )}
           </div>
           <div className="c-detail-actions">
-            <button className="c-btn c-btn-outline" onClick={download} disabled={!meme.url || downloading}>
-              {downloading ? 'Preparing…' : 'Download meme'}
+            <button className="c-btn c-btn-primary" onClick={() => exportMeme('send')} disabled={!meme.url || !!busy}>
+              <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M4 12v7a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-7M12 3v12M7 8l5-5 5 5" /></svg>
+              {busy === 'send' ? 'Getting it ready…' : 'Send to group chat'}
+            </button>
+            <button className="c-btn c-btn-outline" onClick={() => exportMeme('save')} disabled={!meme.url || !!busy}>
+              {busy === 'save' ? 'Preparing…' : 'Download'}
             </button>
             {isOwner && (
               <DeleteMeme
@@ -250,6 +290,12 @@ export default function Detail({
               />
             )}
           </div>
+          {chosen && (
+            <p className="c-share-note">
+              Sharing with <q>{chosen.content}</q>
+              {picked === null ? ' (the current headliner). Click another caption to use it instead.' : '.'}
+            </p>
+          )}
           <details className="c-desc">
             <summary>What the AI saw</summary>
             <p>{meme.description}</p>
@@ -259,8 +305,8 @@ export default function Detail({
         <section className="c-captions" aria-labelledby="captions-title">
           <h1 id="captions-title">The lineup</h1>
           <p className="c-sub">Five captions, ranked by votes. Vote up the funny ones and down the duds, and the top caption becomes the meme.{' '}
-            <span className="c-mouse">Hover any caption to try it on the photo.</span>
-            <span className="c-touch">Tap any caption to try it on the photo.</span></p>
+            <span className="c-mouse">Hover a caption to try it on the photo, click to pick it.</span>
+            <span className="c-touch">Tap a caption to put it on the photo.</span></p>
 
           <ol className="c-cap-list">
             {ordered.map((c, i) => {
@@ -272,11 +318,11 @@ export default function Detail({
                 <li
                   key={c.id}
                   ref={(el) => { if (el) rowRefs.current.set(c.id, el); else rowRefs.current.delete(c.id) }}
-                  className={`c-cap${leading ? ' is-leading' : ''}${preview === c.id ? ' is-preview' : ''}`}
+                  className={`c-cap${leading ? ' is-leading' : ''}${preview === c.id ? ' is-preview' : ''}${picked === c.id ? ' is-picked' : ''}`}
                   onClick={(e) => {
-                    // Touch screens have no hover: tapping a caption (not its vote buttons) previews it
+                    // Clicking (or tapping) a caption, not its vote buttons, puts it on the photo to share
                     if ((e.target as HTMLElement).closest('.c-vote')) return
-                    setPreview((p) => (p === c.id ? null : c.id))
+                    setPicked((p) => (p === c.id ? null : c.id))
                   }}
                   onMouseEnter={() => setPreview(c.id)}
                   onMouseLeave={() => setPreview(null)}
